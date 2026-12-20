@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Ninth Tenant — a flashlight horror game</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+  canvas{display:block;background:#050505;cursor:crosshair}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   THE NINTH TENANT
+   An original flashlight horror game. One static file, offline.
+   You are the night caretaker of a condemned boarding house.
+   Eight tenants are on the ledger. Something in the dark is
+   collecting rent from a ninth. Find the 5 torn ledger pages,
+   keep your flashlight alive, and get out the front door.
+   WASD / arrows move · mouse aims the flashlight · Shift runs
+   F toggles the light · E interacts · R restarts
+   ============================================================ */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720;
+
+/* ---------- deterministic rng (stable decoration) ---------- */
+let seed = 1913;
+function rnd(){ seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+function rr(a,b){ return a + rnd() * (b - a); }
+
+/* ---------- the house: rooms, walls, furniture ---------- */
+// wall segments [x,y,w,h]
+const WALLS = [
+  [0,0,1280,26],[0,694,1280,26],[0,0,26,720],[1254,0,26,720],
+  [400,26,22,250],[400,356,22,338],            // west partition, door gap 276..356
+  [858,26,22,210],[858,316,22,378],            // east partition, door gap 236..316
+  [26,430,240,22],[346,430,76,22],             // south-west room wall, gap 266..346
+  [880,470,180,22],[1140,470,114,22],          // south-east room wall, gap 1060..1140
+  [560,180,160,22],[560,180,22,150],           // central closet stub
+];
+const ROOMS = [
+  {x:26,y:26,w:374,h:404,floor:"#3d2c1e",name:"PARLOUR"},
+  {x:422,y:26,w:436,h:668,floor:"#35271b",name:"THE HALL"},
+  {x:880,y:26,w:374,h:444,floor:"#38241c",name:"LANDLADY'S ROOM"},
+  {x:26,y:452,w:374,h:242,floor:"#2e241a",name:"CELLAR STAIRS"},
+  {x:880,y:492,w:374,h:202,floor:"#2c2016",name:"BOILER ROOM"},
+];
+// furniture: [x,y,w,h,kind]
+const FURN = [
+  [70,80,150,54,"sofa"],[70,300,90,90,"table"],[280,90,70,120,"shelf"],
+  [110,180,46,46,"chair"],[300,330,60,44,"desk"],
+  [500,80,120,40,"bench"],[700,560,130,46,"bench"],[470,600,80,60,"crate"],
+  [920,90,170,80,"bed"],[1140,240,80,110,"wardrobe"],[930,330,90,50,"desk"],
+  [90,540,120,50,"crate"],[260,600,90,60,"barrel"],[120,620,60,44,"crate"],
+  [960,560,110,70,"boiler"],[1140,600,70,60,"crate"],
+];
+const STAINS = []; for(let i=0;i<70;i++) STAINS.push([rr(40,1240),rr(40,680),rr(14,90),rr(0.05,0.22)]);
+const PLANKS = []; for(let i=0;i<220;i++) PLANKS.push([rr(30,1250),rr(30,690),rr(40,130)]);
+const DUST = []; for(let i=0;i<130;i++) DUST.push({x:rr(0,W),y:rr(0,H),s:rr(0.6,2.2),p:rr(0,6.28)});
+
+const PAGE_SPOTS = [[330,120],[640,120],[1180,300],[150,575],[1010,615]];
+const BATTERY_SPOTS = [[120,380],[760,90],[950,150],[330,640]];
+const EXIT = {x:640,y:694,w:110,h:26};
+
+let state, player, tenant, pages, batteries, keys, mouse, msg, msgT, shake, tGlobal, flicker;
+function reset(){
+  state = "title";
+  player = {x:640,y:640,r:15,angle:-Math.PI/2,hp:100,sanity:100,battery:100,stamina:100,light:true,speed:2.6,step:0};
+  tenant = {x:180,y:140,r:20,angle:0,state:"lurk",speed:1.15,seen:0,teleportT:0,alpha:0};
+  pages = PAGE_SPOTS.map(p=>({x:p[0],y:p[1],got:false,rot:rr(-0.4,0.4)}));
+  batteries = BATTERY_SPOTS.map(p=>({x:p[0],y:p[1],got:false}));
+  keys = {}; mouse = {x:640,y:200}; msg = ""; msgT = 0; shake = 0; tGlobal = 0; flicker = 1;
+}
+reset();
+
+addEventListener("keydown", e=>{
+  keys[e.key.toLowerCase()] = true;
+  if(e.key === " "){ e.preventDefault(); }
+  if(state === "title" && (e.key === "Enter" || e.key === " ")){ startGame(); }
+  if((state === "dead" || state === "escaped") && e.key.toLowerCase() === "r"){ reset(); startGame(); }
+  if(state === "play" && e.key.toLowerCase() === "f"){ player.light = !player.light; blip(player.light?1400:700,0.05,"square",0.05); }
+  if(state === "play" && e.key.toLowerCase() === "e"){ interact(); }
+});
+addEventListener("keyup", e=>{ keys[e.key.toLowerCase()] = false; });
+cv.addEventListener("mousemove", e=>{
+  const b = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - b.left) * W / b.width;
+  mouse.y = (e.clientY - b.top) * H / b.height;
+});
+cv.addEventListener("click", ()=>{ if(state === "title") startGame(); });
+
+function startGame(){ state = "play"; say("Find the 5 torn ledger pages. Then the front door.", 4); drone(); }
+function say(s, t){ msg = s; msgT = t || 3; }
+function pagesGot(){ return pages.filter(p=>p.got).length; }
+
+/* ---------- audio: all synthesized, no files ---------- */
+let AC = null, droneOsc = null;
+function audio(){ if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} } return AC; }
+function blip(freq, dur, type, vol){
+  const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || "sine"; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol || 0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+}
+function drone(){
+  const ac = audio(); if(!ac || droneOsc) return;
+  droneOsc = ac.createOscillator(); const g = ac.createGain();
+  droneOsc.type = "triangle"; droneOsc.frequency.value = 55; g.gain.value = 0.035;
+  droneOsc.connect(g).connect(ac.destination); droneOsc.start();
+}
+function heartbeat(intensity){
+  blip(52, 0.16, "sine", 0.10 + intensity * 0.16);
+  setTimeout(()=>blip(46, 0.13, "sine", 0.07 + intensity * 0.11), 170);
+}
+function shriek(){ blip(1900,0.5,"sawtooth",0.10); blip(1250,0.7,"sawtooth",0.07); }
+
+/* ---------- collision ---------- */
+function hitsWall(x,y,r){
+  for(const w of WALLS){
+    if(x + r > w[0] && x - r < w[0] + w[2] && y + r > w[1] && y - r < w[1] + w[3]) return true;
+  }
+  for(const f of FURN){
+    if(x + r*0.8 > f[0] && x - r*0.8 < f[0] + f[2] && y + r*0.8 > f[1] && y - r*0.8 < f[1] + f[3]) return true;
+  }
+  return false;
+}
+function moveActor(a, dx, dy){
+  if(!hitsWall(a.x + dx, a.y, a.r)) a.x += dx;
+  if(!hitsWall(a.x, a.y + dy, a.r)) a.y += dy;
+}
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+function angleDiff(a,b){ let d = a-b; while(d>Math.PI)d-=2*Math.PI; while(d<-Math.PI)d+=2*Math.PI; return d; }
+function inBeam(x,y){
+  if(!player.light || player.battery <= 0) return false;
+  const d = Math.hypot(x-player.x, y-player.y);
+  if(d > 460) return false;
+  const a = Math.atan2(y-player.y, x-player.x);
+  return Math.abs(angleDiff(a, player.angle)) < 0.42 || d < 70;
+}
+
+function interact(){
+  for(const p of pages){
+    if(!p.got && Math.hypot(p.x-player.x,p.y-player.y) < 46){
+      p.got = true; blip(880,0.25,"triangle",0.09); setTimeout(()=>blip(1174,0.35,"triangle",0.08),120);
+      say(pagesGot() >= 5 ? "All five pages. The front door will open now. RUN." :
+          "Ledger page " + pagesGot() + " of 5. It is warm. It should not be warm.", 3.5);
+      tenant.speed += 0.22; tenant.state = "hunt";
+      return;
+    }
+  }
+  for(const b of batteries){
+    if(!b.got && Math.hypot(b.x-player.x,b.y-player.y) < 42){
+      b.got = true; player.battery = Math.min(100, player.battery + 55);
+      blip(660,0.15,"square",0.06); say("Fresh batteries. The dark steps back.", 2.5); return;
+    }
+  }
+  if(Math.abs(player.x-EXIT.x) < 70 && player.y > 640){
+    if(pagesGot() >= 5){ state = "escaped"; blip(523,0.6,"triangle",0.1); setTimeout(()=>blip(784,0.9,"triangle",0.1),250); }
+    else say("Locked. The ledger is incomplete — " + pagesGot() + " of 5 pages.", 3);
+  }
+}
+
+/* ---------- update ---------- */
+let heartT = 0;
+function update(dt){
+  tGlobal += dt;
+  if(msgT > 0) msgT -= dt;
+  if(shake > 0) shake = Math.max(0, shake - dt * 26);
+  // flashlight flicker, worse as battery dies
+  const low = player.battery < 25 ? 0.25 : 0.04;
+  flicker = Math.random() < low ? rr(0.25,0.7) : rr(0.94,1);
+  if(state !== "play") return;
+
+  player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  let dx = 0, dy = 0;
+  if(keys["w"]||keys["arrowup"]) dy -= 1;
+  if(keys["s"]||keys["arrowdown"]) dy += 1;
+  if(keys["a"]||keys["arrowleft"]) dx -= 1;
+  if(keys["d"]||keys["arrowright"]) dx += 1;
+  const running = (keys["shift"]) && player.stamina > 2 && (dx||dy);
+  const sp = player.speed * (running ? 1.75 : 1) * dt * 60;
+  if(dx||dy){
+    const m = Math.hypot(dx,dy);
+    moveActor(player, dx/m*sp, dy/m*sp);
+    player.step += dt * (running ? 11 : 7);
+    if(running) player.stamina = Math.max(0, player.stamina - dt*26);
+  }
+  if(!running) player.stamina = Math.min(100, player.stamina + dt*15);
+
+  if(player.light) player.battery = Math.max(0, player.battery - dt*1.15);
+  const lit = player.light && player.battery > 0;
+  player.sanity += (lit ? dt*2.2 : -dt*3.4);
+  player.sanity = Math.max(0, Math.min(100, player.sanity));
+  if(player.sanity <= 0){ player.hp -= dt*4; }
+  if(player.hp <= 0){ state = "dead"; shriek(); return; }
+
+  /* --- the Ninth Tenant --- */
+  const d = dist(player, tenant);
+  const seen = inBeam(tenant.x, tenant.y);
+  tenant.alpha += ((seen ? 1 : 0.16) - tenant.alpha) * Math.min(1, dt*5);
+  if(seen && d < 330){
+    // caught in the beam: it freezes, and hates you for it
+    tenant.state = "frozen"; tenant.seen += dt;
+    player.sanity -= dt*7;
+    if(tenant.seen > 2.6){ // it vanishes — and reappears somewhere worse
+      tenant.seen = 0; tenant.state = "hunt";
+      const spots = [[120,120],[1160,120],[120,620],[1160,620],[640,90]];
+      const s = spots[Math.floor(Math.random()*spots.length)];
+      tenant.x = s[0]; tenant.y = s[1]; shriek(); shake = 9;
+      say("It was never standing there. It is standing somewhere else now.", 3);
+    }
+  } else {
+    tenant.seen = Math.max(0, tenant.seen - dt);
+    const hunt = tenant.state === "hunt" || pagesGot() >= 3;
+    const tsp = (hunt ? tenant.speed : tenant.speed*0.55) * dt * 60;
+    const a = Math.atan2(player.y - tenant.y, player.x - tenant.x);
+    tenant.angle = a;
+    // it only walks while unobserved, or while hunting in the dark
+    if(!seen) moveActor(tenant, Math.cos(a)*tsp, Math.sin(a)*tsp);
+  }
+  if(d < 300){ heartT -= dt; if(heartT <= 0){ heartbeat(1 - d/300); heartT = 0.45 + d/300*0.7; } }
+  if(d < 190) player.sanity -= dt * (190-d)/190 * 9;
+  if(d < 40){
+    player.hp -= dt*46; shake = Math.max(shake, 7);
+    player.sanity -= dt*22;
+    if(Math.random() < dt*3) shriek();
+    // knock the tenant back a step so escape is possible
+    moveActor(tenant, -Math.cos(tenant.angle)*2.2, -Math.sin(tenant.angle)*2.2);
+  }
+  // proximity prompts
+  if(msgT <= 0){
+    for(const p of pages) if(!p.got && Math.hypot(p.x-player.x,p.y-player.y) < 46) say("Press E — take the ledger page", 0.4);
+    for(const b of batteries) if(!b.got && Math.hypot(b.x-player.x,b.y-player.y) < 42) say("Press E — take the batteries", 0.4);
+    if(Math.abs(player.x-EXIT.x) < 70 && player.y > 640) say("Press E — the front door", 0.4);
+  }
+}
+
+/* ---------- drawing ---------- */
+function drawHouse(){
+  ctx.fillStyle = "#0a0806"; ctx.fillRect(0,0,W,H);
+  for(const r of ROOMS){ ctx.fillStyle = r.floor; ctx.fillRect(r.x,r.y,r.w,r.h); }
+  // floorboards
+  ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.lineWidth = 1;
+  for(const p of PLANKS){ ctx.beginPath(); ctx.moveTo(p[0],p[1]); ctx.lineTo(p[0]+p[2],p[1]); ctx.stroke(); }
+  // rugs
+  ctx.fillStyle = "rgba(96,26,30,0.55)"; ctx.fillRect(120,150,240,150);
+  ctx.strokeStyle = "rgba(190,150,90,0.5)"; ctx.lineWidth = 3; ctx.strokeRect(132,162,216,126);
+  ctx.fillStyle = "rgba(40,52,66,0.55)"; ctx.fillRect(920,150,220,140);
+  ctx.strokeStyle = "rgba(150,160,170,0.4)"; ctx.strokeRect(932,162,196,116);
+  // stains
+  for(const s of STAINS){
+    const g = ctx.createRadialGradient(s[0],s[1],2,s[0],s[1],s[2]);
+    g.addColorStop(0,"rgba(0,0,0,"+s[3]+")"); g.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(s[0],s[1],s[2],0,7); ctx.fill();
+  }
+  // furniture
+  for(const f of FURN){
+    const [x,y,w,h,k] = f;
+    ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(x+5,y+7,w,h);
+    if(k==="sofa"){ ctx.fillStyle="#4a2430"; ctx.fillRect(x,y,w,h); ctx.fillStyle="#5d2f3e"; ctx.fillRect(x+8,y+8,w-16,h-16);
+      ctx.strokeStyle="rgba(0,0,0,0.5)"; ctx.strokeRect(x+8,y+8,(w-16)/2,h-16); ctx.strokeRect(x+8+(w-16)/2,y+8,(w-16)/2,h-16); }
+    else if(k==="bed"){ ctx.fillStyle="#3a3f52"; ctx.fillRect(x,y,w,h); ctx.fillStyle="#cfc8b8"; ctx.fillRect(x+8,y+8,44,h-16);
+      ctx.fillStyle="#5a2e35"; ctx.fillRect(x+56,y+6,w-64,h-12); }
+    else if(k==="shelf"||k==="wardrobe"){ ctx.fillStyle="#3d2a18"; ctx.fillRect(x,y,w,h);
+      for(let i=0;i<4;i++){ ctx.fillStyle=["#6e3b2e","#2e4a5a","#5a5a2e","#4a2e5a"][i%4];
+        ctx.fillRect(x+7+i*((w-14)/4), y+10, (w-14)/4-5, h-20); } }
+    else if(k==="boiler"){ ctx.fillStyle="#33383c"; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,w/2.4,0,7); ctx.fill();
+      ctx.fillStyle="#15181a"; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,w/5,0,7); ctx.fill();
+      const fg = ctx.createRadialGradient(x+w/2,y+h/2,2,x+w/2,y+h/2,w/4.4);
+      fg.addColorStop(0,"rgba(255,150,50,0.95)"); fg.addColorStop(1,"rgba(255,60,0,0)");
+      ctx.fillStyle=fg; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,w/4.4,0,7); ctx.fill(); }
+    else if(k==="barrel"){ ctx.fillStyle="#4a3520"; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,w/2.2,0,7); ctx.fill();
+      ctx.strokeStyle="#241708"; ctx.lineWidth=4; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,w/3.1,0,7); ctx.stroke(); }
+    else { ctx.fillStyle="#43301c"; ctx.fillRect(x,y,w,h); ctx.fillStyle="#543e24"; ctx.fillRect(x+5,y+5,w-10,h-10); }
+  }
+  // walls
+  for(const w of WALLS){
+    ctx.fillStyle = "#17110c"; ctx.fillRect(w[0],w[1],w[2],w[3]);
+    ctx.fillStyle = "#4d3b28"; ctx.fillRect(w[0],w[1],w[2],4);
+    ctx.fillStyle = "rgba(120,95,60,0.35)"; ctx.fillRect(w[0],w[1]+4,w[2],2);
+  }
+  // exit door
+  const open = pagesGot() >= 5;
+  ctx.fillStyle = open ? "#2e5a34" : "#5a2320";
+  ctx.fillRect(EXIT.x-EXIT.w/2, EXIT.y, EXIT.w, EXIT.h);
+  ctx.fillStyle = open ? "#bfffc9" : "#ffb3a3";
+  ctx.font = "bold 15px Georgia, serif"; ctx.textAlign = "center";
+  ctx.fillText(open ? "EXIT — OPEN" : "FRONT DOOR — LOCKED", EXIT.x, EXIT.y - 10);
+  // pages & batteries (faint glint so they read in the dark)
+  for(const p of pages){ if(p.got) continue;
+    const pulse = 0.55 + 0.45*Math.sin(tGlobal*3 + p.x);
+    ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.rot);
+    ctx.shadowColor = "rgba(255,220,150,"+(0.8*pulse)+")"; ctx.shadowBlur = 18*pulse;
+    ctx.fillStyle = "#e8dcc0"; ctx.fillRect(-13,-17,26,34);
+    ctx.shadowBlur = 0; ctx.strokeStyle = "#8a7a55"; ctx.strokeRect(-13,-17,26,34);
+    ctx.strokeStyle = "rgba(60,40,20,0.8)"; ctx.lineWidth = 1.4;
+    for(let i=0;i<5;i++){ ctx.beginPath(); ctx.moveTo(-9,-10+i*6); ctx.lineTo(9,-10+i*6); ctx.stroke(); }
+    ctx.restore();
+  }
+  for(const b of batteries){ if(b.got) continue;
+    ctx.save(); ctx.translate(b.x,b.y);
+    ctx.shadowColor = "rgba(140,255,170,0.8)"; ctx.shadowBlur = 12;
+    ctx.fillStyle = "#1d5a34"; ctx.fillRect(-7,-12,14,24);
+    ctx.fillStyle = "#cfe8d4"; ctx.fillRect(-3,-16,6,5);
+    ctx.fillStyle = "#eaffef"; ctx.font = "bold 11px monospace"; ctx.textAlign="center"; ctx.fillText("+",0,4);
+    ctx.restore();
+  }
+}
+
+function drawTenant(){
+  const a = tenant.alpha;
+  if(a <= 0.02) return;
+  ctx.save(); ctx.translate(tenant.x, tenant.y);
+  // too-tall shadow body, edges dissolving
+  const g = ctx.createRadialGradient(0,-6,4,0,0,58);
+  g.addColorStop(0,"rgba(2,2,4,"+(0.96*a)+")");
+  g.addColorStop(0.55,"rgba(4,4,8,"+(0.82*a)+")");
+  g.addColorStop(1,"rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.ellipse(0,0,34,58,0,0,7); ctx.fill();
+  // shoulders and head, half-seen
+  ctx.fillStyle = "rgba(6,6,10,"+(0.95*a)+")";
+  ctx.beginPath(); ctx.ellipse(0,16,26,34,0,0,7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(0,-30,13,18,0,0,7); ctx.fill();
+  ctx.fillStyle = "rgba(196,186,164,"+(0.34*a)+")";
+  ctx.beginPath(); ctx.ellipse(0,-29,10.5,15,0,0,7); ctx.fill();
+  // long arms
+  ctx.strokeStyle = "rgba(5,5,9,"+(0.9*a)+")"; ctx.lineWidth = 9; ctx.lineCap = "round";
+  const sway = Math.sin(tGlobal*1.7)*5;
+  ctx.beginPath(); ctx.moveTo(-20,-6); ctx.lineTo(-34+sway,44); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(20,-6); ctx.lineTo(34-sway,44); ctx.stroke();
+  // fingers
+  ctx.lineWidth = 2.4;
+  for(const sx of [-1,1]) for(let i=-1;i<=1;i++){
+    ctx.beginPath(); ctx.moveTo(sx*34 - sx*sway, 44); ctx.lineTo(sx*34 - sx*sway + i*5, 60); ctx.stroke();
+  }
+  // the eyes: the only part that is ever fully there
+  const blink = (tGlobal % 4.7) > 4.55 ? 0.12 : 1;
+  ctx.shadowColor = "rgba(255,240,200,0.95)"; ctx.shadowBlur = 16;
+  ctx.fillStyle = "rgba(255,244,205,"+Math.max(a,0.85)+")";
+  ctx.beginPath(); ctx.ellipse(-6,-33,3.8,5.4*blink,0,0,7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(6,-33,3.8,5.4*blink,0,0,7); ctx.fill();
+  ctx.shadowBlur = 0;
+  // a mouth that is slightly too wide, only in the beam
+  if(a > 0.55){
+    ctx.strokeStyle = "rgba(190,180,160,"+((a-0.55)*1.6)+")"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(0,-22,8,0.25*Math.PI,0.75*Math.PI); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawPlayer(){
+  ctx.save(); ctx.translate(player.x, player.y);
+  const bob = Math.sin(player.step)*1.6;
+  ctx.fillStyle = "rgba(0,0,0,0.6)";
+  ctx.beginPath(); ctx.ellipse(3,10,17,8,0,0,7); ctx.fill();
+  ctx.rotate(player.angle + Math.PI/2);
+  // coat
+  ctx.fillStyle = "#2c3644";
+  ctx.beginPath(); ctx.ellipse(0,bob*0.3,15,19,0,0,7); ctx.fill();
+  ctx.fillStyle = "#3a4759";
+  ctx.beginPath(); ctx.ellipse(0,-4+bob*0.3,11,13,0,0,7); ctx.fill();
+  // head + cap
+  ctx.fillStyle = "#c9a582"; ctx.beginPath(); ctx.arc(0,-8+bob*0.3,8,0,7); ctx.fill();
+  ctx.fillStyle = "#1d2733"; ctx.beginPath(); ctx.arc(0,-10+bob*0.3,8.4,Math.PI,0); ctx.fill();
+  ctx.fillRect(-8.4,-11+bob*0.3,16.8,3.4);
+  // arm holding the flashlight, pointing forward
+  ctx.strokeStyle = "#2c3644"; ctx.lineWidth = 7; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(9,2); ctx.lineTo(13,-16); ctx.stroke();
+  ctx.fillStyle = "#c9a582"; ctx.beginPath(); ctx.arc(13,-17,4,0,7); ctx.fill();
+  ctx.fillStyle = "#888f96"; ctx.fillRect(10,-26,6,10);
+  ctx.fillStyle = player.light && player.battery>0 ? "#fff3c4" : "#333";
+  ctx.beginPath(); ctx.arc(13,-26,3.4,0,7); ctx.fill();
+  ctx.restore();
+}
+
+/* darkness + flashlight cone, composited on an offscreen layer */
+const dark = document.createElement("canvas"); dark.width = W; dark.height = H;
+const dctx = dark.getContext("2d");
+function drawDarkness(){
+  dctx.globalCompositeOperation = "source-over";
+  dctx.clearRect(0,0,W,H);
+  const sanityDark = 0.86 + (100-player.sanity)/100*0.07;
+  dctx.fillStyle = "rgba(1,1,3,"+sanityDark+")";
+  dctx.fillRect(0,0,W,H);
+  dctx.globalCompositeOperation = "destination-out";
+  // faint ambient pool around the player
+  let g = dctx.createRadialGradient(player.x,player.y,10,player.x,player.y,150);
+  g.addColorStop(0,"rgba(0,0,0,0.72)"); g.addColorStop(1,"rgba(0,0,0,0)");
+  dctx.fillStyle = g; dctx.beginPath(); dctx.arc(player.x,player.y,150,0,7); dctx.fill();
+  // boiler glow
+  g = dctx.createRadialGradient(1015,595,6,1015,595,110);
+  g.addColorStop(0,"rgba(0,0,0,0.5)"); g.addColorStop(1,"rgba(0,0,0,0)");
+  dctx.fillStyle = g; dctx.beginPath(); dctx.arc(1015,595,110,0,7); dctx.fill();
+  if(player.light && player.battery > 0){
+    const reach = (400 + player.battery*1.9) * flicker;
+    const spread = 0.44;
+    const steps = 26;
+    for(let i=0;i<steps;i++){
+      const f = i/steps;
+      const r = reach * (0.25 + 0.75*f);
+      const a0 = player.angle - spread*(1-f*0.35), a1 = player.angle + spread*(1-f*0.35);
+      const gg = dctx.createRadialGradient(player.x,player.y,10,player.x,player.y,r);
+      gg.addColorStop(0,"rgba(0,0,0,"+(0.5*flicker)+")");
+      gg.addColorStop(0.55,"rgba(0,0,0,"+(0.42*flicker)+")");
+      gg.addColorStop(1,"rgba(0,0,0,0)");
+      dctx.fillStyle = gg;
+      dctx.beginPath(); dctx.moveTo(player.x,player.y);
+      dctx.arc(player.x,player.y,r,a0,a1); dctx.closePath(); dctx.fill();
+    }
+    // bright core at the lamp
+    g = dctx.createRadialGradient(player.x,player.y,2,player.x,player.y,90*flicker);
+    g.addColorStop(0,"rgba(0,0,0,0.95)"); g.addColorStop(1,"rgba(0,0,0,0)");
+    dctx.fillStyle = g; dctx.beginPath(); dctx.arc(player.x,player.y,90*flicker,0,7); dctx.fill();
+  }
+  ctx.drawImage(dark,0,0);
+  // warm tint inside the cone + dust motes
+  if(player.light && player.battery > 0){
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const reach = (400 + player.battery*1.9) * flicker;
+    const g2 = ctx.createRadialGradient(player.x,player.y,20,player.x,player.y,reach);
+    g2.addColorStop(0,"rgba(255,196,110,"+(0.34*flicker)+")");
+    g2.addColorStop(0.6,"rgba(255,170,80,"+(0.15*flicker)+")");
+    g2.addColorStop(1,"rgba(255,150,60,0)");
+    ctx.fillStyle = g2;
+    ctx.beginPath(); ctx.moveTo(player.x,player.y);
+    ctx.arc(player.x,player.y,reach,player.angle-0.44,player.angle+0.44);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "rgba(255,230,180,0.5)";
+    for(const d of DUST){
+      const x = d.x + Math.sin(tGlobal*0.4+d.p)*14, y = d.y + Math.cos(tGlobal*0.3+d.p)*10;
+      if(inBeam(x,y)){ ctx.beginPath(); ctx.arc(x,y,d.s,0,7); ctx.fill(); }
+    }
+    ctx.restore();
+  }
+}
+
+function bar(x,y,w,label,val,color){
+  ctx.fillStyle = "rgba(0,0,0,0.62)"; ctx.fillRect(x-4,y-16,w+8,40);
+  ctx.strokeStyle = "rgba(200,180,140,0.35)"; ctx.lineWidth = 1; ctx.strokeRect(x-4,y-16,w+8,40);
+  ctx.fillStyle = "#d8c9a3"; ctx.font = "bold 12px Georgia, serif"; ctx.textAlign = "left";
+  ctx.fillText(label, x, y-4);
+  ctx.fillStyle = "rgba(255,255,255,0.14)"; ctx.fillRect(x,y+2,w,9);
+  ctx.fillStyle = color; ctx.fillRect(x,y+2,w*Math.max(0,val)/100,9);
+  ctx.fillStyle = "#f2e8d0"; ctx.font = "bold 11px monospace"; ctx.textAlign = "right";
+  ctx.fillText(Math.round(val)+"%", x+w, y-4);
+}
+function drawHUD(){
+  bar(28, 44, 190, "HEALTH", player.hp, player.hp>35 ? "#b83a34" : "#ff5040");
+  bar(28, 94, 190, "SANITY", player.sanity, "#7a86c9");
+  bar(28, 144, 190, "FLASHLIGHT", player.battery, player.battery>25 ? "#e8b84b" : "#ff7a30");
+  bar(28, 194, 190, "STAMINA", player.stamina, "#5a9a6a");
+  // ledger pages, top right
+  ctx.fillStyle = "rgba(0,0,0,0.62)"; ctx.fillRect(W-252,28,224,64);
+  ctx.strokeStyle = "rgba(200,180,140,0.35)"; ctx.strokeRect(W-252,28,224,64);
+  ctx.fillStyle = "#d8c9a3"; ctx.font = "bold 13px Georgia, serif"; ctx.textAlign = "left";
+  ctx.fillText("LEDGER PAGES", W-236, 50);
+  for(let i=0;i<5;i++){
+    ctx.fillStyle = i < pagesGot() ? "#e8dcc0" : "rgba(255,255,255,0.13)";
+    ctx.fillRect(W-236+i*42, 58, 30, 24);
+    ctx.strokeStyle = "rgba(0,0,0,0.6)"; ctx.strokeRect(W-236+i*42, 58, 30, 24);
+  }
+  ctx.fillStyle = "#f2e8d0"; ctx.font = "bold 15px monospace"; ctx.textAlign = "right";
+  ctx.fillText(pagesGot()+" / 5", W-40, 50);
+  // room name
+  let room = "";
+  for(const r of ROOMS) if(player.x>r.x&&player.x<r.x+r.w&&player.y>r.y&&player.y<r.y+r.h) room = r.name;
+  ctx.fillStyle = "rgba(216,201,163,0.75)"; ctx.font = "italic 16px Georgia, serif"; ctx.textAlign = "center";
+  ctx.fillText(room, W/2, 44);
+  // message
+  if(msgT > 0 && msg){
+    ctx.font = "italic 21px Georgia, serif";
+    const w = ctx.measureText(msg).width;
+    ctx.fillStyle = "rgba(0,0,0,0.66)"; ctx.fillRect(W/2-w/2-18, H-86, w+36, 42);
+    ctx.strokeStyle = "rgba(200,180,140,0.4)"; ctx.strokeRect(W/2-w/2-18, H-86, w+36, 42);
+    ctx.fillStyle = "#f0e4c8"; ctx.textAlign = "center"; ctx.fillText(msg, W/2, H-58);
+  }
+  ctx.fillStyle = "rgba(216,201,163,0.55)"; ctx.font = "13px Georgia, serif"; ctx.textAlign = "right";
+  ctx.fillText("WASD move · mouse aim · Shift run · F light · E use", W-28, H-22);
+  // low-health / low-sanity pulse
+  const danger = Math.max(player.hp<35 ? (35-player.hp)/35 : 0, player.sanity<30 ? (30-player.sanity)/30 : 0);
+  if(danger > 0){
+    const p = danger * (0.35 + 0.3*Math.sin(tGlobal*5));
+    const g = ctx.createRadialGradient(W/2,H/2,H*0.32,W/2,H/2,H*0.75);
+    g.addColorStop(0,"rgba(120,0,0,0)"); g.addColorStop(1,"rgba(120,0,0,"+p+")");
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  }
+}
+
+function grainAndVignette(){
+  const g = ctx.createRadialGradient(W/2,H/2,H*0.42,W/2,H/2,H*0.86);
+  g.addColorStop(0,"rgba(0,0,0,0)"); g.addColorStop(1,"rgba(0,0,0,0.62)");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = "rgba(255,255,255,0.05)";
+  for(let i=0;i<260;i++) ctx.fillRect(Math.random()*W, Math.random()*H, 1.4, 1.4);
+}
+
+function drawTitle(){
+  drawHouse(); drawTenant(); drawPlayer(); drawDarkness(); grainAndVignette();
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#e8dcc0"; ctx.font = "bold 84px Georgia, serif";
+  ctx.shadowColor = "rgba(0,0,0,0.9)"; ctx.shadowBlur = 24;
+  ctx.fillText("THE NINTH TENANT", W/2, 250);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#b8a67e"; ctx.font = "italic 24px Georgia, serif";
+  ctx.fillText("Eight names on the ledger. Something is collecting rent for a ninth.", W/2, 300);
+  ctx.fillStyle = "#d8c9a3"; ctx.font = "20px Georgia, serif";
+  ctx.fillText("Find the 5 torn ledger pages. Keep the light alive. Get out the front door.", W/2, 368);
+  ctx.fillText("It only walks while you are not looking at it. Mostly.", W/2, 402);
+  const pulse = 0.65 + 0.35*Math.sin(tGlobal*3);
+  ctx.fillStyle = "rgba(240,228,200,"+pulse+")"; ctx.font = "bold 27px Georgia, serif";
+  ctx.fillText("— click, or press Enter, to take the night shift —", W/2, 486);
+  ctx.fillStyle = "rgba(216,201,163,0.7)"; ctx.font = "16px Georgia, serif";
+  ctx.fillText("WASD / arrows move · mouse aims the flashlight · Shift run · F light · E use · R restart", W/2, 540);
+}
+function drawEnd(dead){
+  drawHouse(); drawTenant(); drawPlayer(); drawDarkness(); grainAndVignette();
+  ctx.fillStyle = dead ? "rgba(24,0,0,0.72)" : "rgba(0,14,6,0.66)"; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = dead ? "#ff6a5a" : "#bfffc9"; ctx.font = "bold 92px Georgia, serif";
+  ctx.shadowColor = "rgba(0,0,0,0.9)"; ctx.shadowBlur = 26;
+  ctx.fillText(dead ? "YOU ARE THE NINTH" : "YOU GOT OUT", W/2, 290);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#e8dcc0"; ctx.font = "italic 25px Georgia, serif";
+  ctx.fillText(dead ? "The ledger has a new name on it. Yours. In your own handwriting."
+                    : "Dawn. The house keeps its eight tenants, and its secret.", W/2, 348);
+  ctx.font = "21px Georgia, serif"; ctx.fillStyle = "#d8c9a3";
+  ctx.fillText("Ledger pages recovered: " + pagesGot() + " / 5      Health: " + Math.max(0,Math.round(player.hp)) + "%", W/2, 410);
+  const pulse = 0.65 + 0.35*Math.sin(tGlobal*3);
+  ctx.fillStyle = "rgba(240,228,200,"+pulse+")"; ctx.font = "bold 26px Georgia, serif";
+  ctx.fillText("press R to work another night", W/2, 486);
+}
+
+function draw(){
+  ctx.save();
+  if(shake > 0) ctx.translate(rr(-shake,shake), rr(-shake,shake));
+  if(state === "title") drawTitle();
+  else if(state === "dead") drawEnd(true);
+  else if(state === "escaped") drawEnd(false);
+  else { drawHouse(); drawTenant(); drawPlayer(); drawDarkness(); grainAndVignette(); drawHUD(); }
+  ctx.restore();
+}
+
+/* ---------- screenshot staging (real renders of this code) ----------
+   #shot-title / #shot-play / #shot-entity / #shot-dead pose the
+   game deterministically so screenshots show actual gameplay. */
+function stage(name){
+  reset();
+  if(name === "title"){ player.x=640; player.y=560; player.angle=-Math.PI/2;
+    tenant.x=640; tenant.y=210; tenant.alpha=0.9; state="title"; }
+  else if(name === "play"){ state="play"; player.x=640; player.y=520; player.angle=-Math.PI/2;
+    mouse.x=640; mouse.y=120; tenant.x=505; tenant.y=190; tenant.alpha=0.55;
+    pages[0].got=true; pages[1].got=true; player.hp=86; player.sanity=74; player.battery=68;
+    say("Ledger page 2 of 5. It is warm. It should not be warm.", 99); }
+  else if(name === "entity"){ state="play"; player.x=545; player.y=455;
+    tenant.x=735; tenant.y=275; tenant.alpha=1;
+    player.angle=Math.atan2(tenant.y-player.y, tenant.x-player.x);
+    mouse.x=tenant.x; mouse.y=tenant.y;
+    pages[0].got=true; pages[1].got=true; pages[2].got=true;
+    player.hp=58; player.sanity=41; player.battery=47;
+    say("It only walks while you are not looking at it.", 99); }
+  else if(name === "dead"){ state="dead"; player.x=640; player.y=480; player.angle=-Math.PI/2;
+    tenant.x=640; tenant.y=300; tenant.alpha=1; player.hp=0; pages[0].got=true; pages[1].got=true; pages[2].got=true; }
+  tGlobal = 2.4; flicker = 1;
+}
+if(location.hash.startsWith("#shot-")) stage(location.hash.slice(6));
+
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  if(!location.hash.startsWith("#shot-")) update(dt); else tGlobal += dt*0.15;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
