@@ -1,10 +1,10 @@
 // The Ninth Tenant — entry point (Node 22, standard library only).
-// A flashlight horror game in one static HTML file (game/index.html, offline, no network
-// requests): explore five dark rooms of a condemned boarding house, recover 5 torn ledger
-// pages, manage health, sanity, battery and stamina, and escape the front door while the
-// Ninth Tenant — a half-seen thing that only walks while unobserved and freezes in your
-// light cone — hunts you. WASD moves, mouse aims the flashlight, Shift runs, F toggles
-// the light, E interacts, R restarts.
+// A first-person flashlight horror game in one static HTML file (game/index.html, offline,
+// no network requests): raycast corridors of a gloomy boarding house, find 3 keys, manage
+// sanity and flashlight battery, and open the door at the end of the hall while a tall
+// half-hidden entity stalks then hunts you and a woman in white screams in the dark and
+// slips in behind you unseen. WASD moves, mouse looks, F toggles the flashlight; touch
+// joystick and swipe also work.
 // Copies game/ and screenshots/ beside this file to /output and writes /output/dossier.json
 // with the vendored make.fun library. Outside the grader's container, MAKEFUN_OUTPUT_DIR
 // stands in for /output:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
